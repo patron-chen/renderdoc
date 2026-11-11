@@ -1,4 +1,4 @@
-# RenderDoc Android Hook 管理入口 (支持命令行参数与交互式菜单)
+﻿# RenderDoc Android Hook 管理入口 (支持命令行参数与交互式菜单)
 param(
     [string]$ActionOrPackage = "",
     [string]$DeviceId = "",
@@ -22,7 +22,7 @@ function Show-Help
     Write-Host "`n用法:" -ForegroundColor Cyan
     Write-Host "  .\android_hook.bat <包名>       直接为目标 App 配置注入"
     Write-Host "  .\android_hook.bat unhook     清理还原手机 GPU Layer 设置"
-    Write-Host "  .\android_hook.bat fix-debug  一键写入 Magisk 开机脚本固化 ro.debuggable 解决无日志"
+    Write-Host "  .\android_hook.bat fix-debug  一键写入 Magisk 开机脚本固化调试开关 (兼容 Android 14+)"
     Write-Host "  .\android_hook.bat -u         同 unhook"
     Write-Host "  .\android_hook.bat            打开交互式菜单`n"
 }
@@ -35,17 +35,18 @@ function Set-PersistentDebuggable
     if (![string]::IsNullOrEmpty($DeviceId)) { $cmdPrefix = "adb -s $DeviceId" }
 
     # 直接使用 Base64 编码的 shell 脚本在 root 下执行，彻底避开 Windows cmd 的引号脱落与 && 提权降级问题
-    $shScript = @"
+    $shScript = (@"
 mkdir -p /data/adb/post-fs-data.d
 cat << 'EOF' > /data/adb/post-fs-data.d/debuggable.sh
 #!/system/bin/sh
-# 确保在 Zygote 启动前强制固化 ro.debuggable
+# 确保在 Zygote 启动前强制固化 ro.debuggable 与 Android 14+ JDWP/Dumpable 开关
 resetprop ro.debuggable 1
 resetprop ro.force.debuggable 1
+resetprop -n persist.debug.dalvik.vm.jdwp.enabled 1
 EOF
 chmod 755 /data/adb/post-fs-data.d/debuggable.sh
 ls -l /data/adb/post-fs-data.d/debuggable.sh
-"@
+"@) -replace "`r`n", "`n"
 
     $b64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($shScript))
 
@@ -64,6 +65,7 @@ ls -l /data/adb/post-fs-data.d/debuggable.sh
         cmd.exe /c "$cmdPrefix shell `"su -c 'mkdir -p /data/adb/post-fs-data.d'`"" | Out-Null
         cmd.exe /c "$cmdPrefix shell `"su -c 'echo resetprop ro.debuggable 1 > /data/adb/post-fs-data.d/debuggable.sh'`"" | Out-Null
         cmd.exe /c "$cmdPrefix shell `"su -c 'echo resetprop ro.force.debuggable 1 >> /data/adb/post-fs-data.d/debuggable.sh'`"" | Out-Null
+        cmd.exe /c "$cmdPrefix shell `"su -c 'echo resetprop -n persist.debug.dalvik.vm.jdwp.enabled 1 >> /data/adb/post-fs-data.d/debuggable.sh'`"" | Out-Null
         cmd.exe /c "$cmdPrefix shell `"su -c 'chmod 755 /data/adb/post-fs-data.d/debuggable.sh'`"" | Out-Null
         $check = (cmd.exe /c "$cmdPrefix shell `"su -c 'ls -l /data/adb/post-fs-data.d/debuggable.sh'`"" 2>&1 | Out-String).Trim()
         Write-Host "          $check" -ForegroundColor Gray

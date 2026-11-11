@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     RenderDoc Android 目标应用注入清理/还原脚本
 .DESCRIPTION
@@ -37,7 +37,8 @@ function Exec-Su
     {
         $cmdPrefix = "adb -s $DeviceId"
     }
-    $b64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($CmdStr))
+    $unixCmd = $CmdStr -replace "`r`n", "`n"
+    $b64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($unixCmd))
     $output = cmd.exe /c "$cmdPrefix shell `"su -c 'echo $b64 | base64 -d | sh'`" 2>&1"
     return ($output | Out-String).Trim()
 }
