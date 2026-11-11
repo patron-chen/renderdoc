@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     RenderDoc Android 目标应用免 Launch 注入配置脚本 (支持 Magisk Root)
 .DESCRIPTION
@@ -41,7 +41,8 @@ function Exec-Su
     {
         $cmdPrefix = "adb -s $DeviceId"
     }
-    $b64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($CmdStr))
+    $unixCmd = $CmdStr -replace "`r`n", "`n"
+    $b64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($unixCmd))
     $output = cmd.exe /c "$cmdPrefix shell `"su -c 'echo $b64 | base64 -d | sh'`" 2>&1"
     return ($output | Out-String).Trim()
 }
@@ -126,9 +127,9 @@ else
     Write-Host "      RenderDoc Layer 宿主 APK 已安装在手机上。" -ForegroundColor Gray
 }
 
-# 4. 配置 ro.debuggable 与 SELinux
-Write-Host "`n[4/7] 提升系统调试权限 (ro.debuggable & SELinux Permissive)..." -ForegroundColor Green
-# 利用 Magisk resetprop 动态修改系统只读属性 (无需重启)
+# 4. 配置系统调试权限与 SELinux，并检测 Android 14+ Zygote 调试状态
+Write-Host "`n[4/7] 提升系统调试权限与检查 Zygote Debuggable 状态..." -ForegroundColor Green
+# 利用 Magisk resetprop 动态修改系统只读属性
 Exec-Su "resetprop ro.debuggable 1 || magisk resetprop ro.debuggable 1 || setprop ro.debuggable 1" | Out-Null
 Exec-Su "resetprop ro.force.debuggable 1 || magisk resetprop ro.force.debuggable 1 || setprop ro.force.debuggable 1" | Out-Null
 # 关闭 SELinux 强制限制，避免目标 App 无法读取外部 Layer so
@@ -136,17 +137,44 @@ Exec-Su "setenforce 0" | Out-Null
 # 保持屏幕常亮
 Exec-Su "svc power stayon true" | Out-Null
 
+$sdkStr = Exec-Adb "shell getprop ro.build.version.sdk"
+[int]$sdkVer = 0
+[void][int]::TryParse($sdkStr, [ref]$sdkVer)
+$androidRel = Exec-Adb "shell getprop ro.build.version.release"
 $debuggableVal = Exec-Adb "shell getprop ro.debuggable"
-Write-Host "      当前 ro.debuggable: $debuggableVal, SELinux: Permissive" -ForegroundColor Gray
+$jdwpEnabledVal = Exec-Adb "shell getprop persist.debug.dalvik.vm.jdwp.enabled"
+$pkgFlags = Exec-Adb "shell dumpsys package $PackageName"
+$isAppDebuggable = ($pkgFlags -match "flags=\[[^\]]*DEBUGGABLE")
 
-# 5. 配置文件与存储权限 (RenderDoc 抓帧存储目录)
+Write-Host "      Android $androidRel (SDK $sdkVer) | ro.debuggable=$debuggableVal | jdwp=$jdwpEnabledVal | App Debuggable=$isAppDebuggable" -ForegroundColor Gray
+
+# Android 14+ (API 34+) Zygote 启动时会读取 persist.debug.dalvik.vm.jdwp.enabled 决定是否调用 PR_SET_DUMPABLE
+$missingZygoteDebug = $false
+if (-not $isAppDebuggable)
+{
+    if ($sdkVer -ge 34 -and $jdwpEnabledVal -ne "1")
+    {
+        $missingZygoteDebug = $true
+        Write-Warning "[!] 检测到 Android $androidRel (SDK $sdkVer) 且目标 App 非 Debuggable 构建，当前 persist.debug.dalvik.vm.jdwp.enabled != 1！"
+        Write-Warning "    Android 14+ 的 Zygote 不再以 ro.debuggable=1 开启进程可调试 (PR_SET_DUMPABLE)，"
+        Write-Warning "    会导致 GraphicsEnvironment / libvulkan / libEGL 静默跳过加载 RenderDoc Layer！"
+        Write-Warning "    请先运行: .\android_hook.bat fix-debug  并重启手机使 Zygote 生效，然后再重新配置。"
+    }
+    elseif ($sdkVer -gt 0 -and $sdkVer -lt 34 -and $debuggableVal -ne "1")
+    {
+        $missingZygoteDebug = $true
+        Write-Warning "[!] 目标 App 非 Debuggable 且 ro.debuggable != 1，请运行 .\android_hook.bat fix-debug 并重启手机。"
+    }
+}
+
+# 5. 配置文件与存储权限 (Android 11+/SDK 30+ RenderDoc 使用 Android/media，旧版使用 Android/data)
 Write-Host "`n[5/7] 配置目标 App 存储权限与目录..." -ForegroundColor Green
 Exec-Su "appops set $PackageName MANAGE_EXTERNAL_STORAGE allow 2>/dev/null" | Out-Null
 Exec-Su "appops set $layerPackage MANAGE_EXTERNAL_STORAGE allow 2>/dev/null" | Out-Null
-# 确保在 /sdcard/Android/data/<pkg>/files/ 存在并有读写权限
-Exec-Su "mkdir -p /sdcard/Android/data/$PackageName/files" | Out-Null
-Exec-Su "chmod -R 777 /sdcard/Android/data/$PackageName" | Out-Null
-Write-Host "      存储目录配置完成。" -ForegroundColor Gray
+$storageFolder = if ($sdkVer -ge 30) { "media" } else { "data" }
+Exec-Su "mkdir -p /sdcard/Android/$storageFolder/$PackageName/files" | Out-Null
+Exec-Su "chmod -R 777 /sdcard/Android/$storageFolder/$PackageName" | Out-Null
+Write-Host "      存储目录配置完成: /sdcard/Android/$storageFolder/$PackageName/files" -ForegroundColor Gray
 
 # 6. 配置 Android 系统的全局 GPU Debug Layers (Vulkan + OpenGL ES)
 Write-Host "`n[6/7] 配置 Android 系统 GPU Debug Layers (Vulkan + GLES)..." -ForegroundColor Green
@@ -163,21 +191,32 @@ Write-Host "      gpu_debug_layer_app    : $layerPackage" -ForegroundColor Gray
 Write-Host "      gpu_debug_layers (VK)  : VK_LAYER_RENDERDOC_Capture" -ForegroundColor Gray
 Write-Host "      gpu_debug_layers (GLES): libVkLayer_GLES_RenderDoc.so" -ForegroundColor Gray
 
-# 7. 配置 ADB 端口转发
-Write-Host "`n[7/7] 配置 ADB 端口转发 (tcp:$Port -> tcp:$Port)..." -ForegroundColor Green
-Exec-Adb "forward tcp:$Port tcp:$Port" | Out-Null
+# 7. 配置 ADB 端口转发 (RenderDoc Android 端监听抽象 Unix Socket @renderdoc_<port>)
+Write-Host "`n[7/7] 配置 ADB 端口转发 (tcp:$Port -> localabstract:renderdoc_$Port)..." -ForegroundColor Green
+Exec-Adb "forward tcp:$Port localabstract:renderdoc_$Port" | Out-Null
 $forwardList = Exec-Adb "forward --list"
 Write-Host "      当前端口转发列表:" -ForegroundColor Gray
 Write-Host "      $forwardList" -ForegroundColor Gray
 
-Write-Host "`n==========================================================" -ForegroundColor Green
-Write-Host " [成功] 目标应用注入环境已准备就绪！" -ForegroundColor Green
-Write-Host "==========================================================" -ForegroundColor Green
-Write-Host "使用步骤:" -ForegroundColor White
-Write-Host " 1. 拿起手机，在手机桌面上像往常一样正常点击打开你的游戏/应用 ($PackageName)" -ForegroundColor Yellow
-Write-Host " 2. 打开 PC 上的 RenderDoc 客户端" -ForegroundColor Yellow
-Write-Host " 3. 点击顶部菜单栏: [File] -> [Attach to Running Instance]" -ForegroundColor Yellow
-Write-Host " 4. 在列表中双击连接 'localhost:$Port' (或手动在 Host 输入框填 localhost:$Port 后点击 Connect)" -ForegroundColor Yellow
-Write-Host " 5. 连接成功后即可像平常一样按 F12 或点击 'Capture Frame' 抓帧！" -ForegroundColor Yellow
-Write-Host " 6. 调试完成后，运行 .\android_unhook.ps1 清理系统 Layer 环境变量。" -ForegroundColor White
-Write-Host "==========================================================`n" -ForegroundColor Green
+if ($missingZygoteDebug)
+{
+    Write-Host "`n==========================================================" -ForegroundColor Yellow
+    Write-Host " [待重启生效] Layer 系统设置已写入，但还差 Zygote 开机调试开关！" -ForegroundColor Yellow
+    Write-Host "==========================================================" -ForegroundColor Yellow
+    Write-Host " 请先执行: .\android_hook.bat fix-debug 并重启手机，重启后再执行一次本脚本。" -ForegroundColor Yellow
+    Write-Host "==========================================================`n" -ForegroundColor Yellow
+}
+else
+{
+    Write-Host "`n==========================================================" -ForegroundColor Green
+    Write-Host " [成功] 目标应用注入环境已准备就绪！" -ForegroundColor Green
+    Write-Host "==========================================================" -ForegroundColor Green
+    Write-Host "使用步骤:" -ForegroundColor White
+    Write-Host " 1. 拿起手机，像往常一样直接点击打开你的游戏/应用 ($PackageName)" -ForegroundColor Yellow
+    Write-Host " 2. 观察屏幕左上角应出现 RenderDoc 叠加层文字，或用 logcat -s renderdoc GraphicsEnvironment 验证" -ForegroundColor Yellow
+    Write-Host " 3. 打开 PC 上的 RenderDoc 客户端: [File] -> [Attach to Running Instance]" -ForegroundColor Yellow
+    Write-Host " 4. 在列表中直接选择当前 Android 设备上的实例，或连接 'localhost' (勿填 ':38920'，默认会自动扫描 38920)" -ForegroundColor Yellow
+    Write-Host " 5. 连接成功后即可按 F12 或点击 'Capture Frame' 抓帧！" -ForegroundColor Yellow
+    Write-Host " 6. 调试完成后，运行 .\android_unhook.bat (或 unhook) 清理系统 Layer 设置。" -ForegroundColor White
+    Write-Host "==========================================================`n" -ForegroundColor Green
+}
